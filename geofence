@@ -1,0 +1,245 @@
+`timescale 1ns/1ps
+
+// ============================================================================
+// 模組名稱：geofence (2021 IC Contest 大學組 - 等級 A 基礎架構)
+// 核心設計理念：
+//   1. 控制路徑 (FSM)：4 狀態機 (READ -> SORT -> CHECK -> OUTPUT)，每筆測資固定 24 週期。
+//   2. 資料路徑 (Datapath)：SORT 與 CHECK 共用「同一組」向量外積 ALU，大幅壓縮面積。
+//   3. 面積優化：僅使用 ~154 顆 D-FF，搭配純組合邏輯多工器切換輸入端點。
+// ============================================================================
+module geofence (
+    input        clk,       // 系統時脈 (正緣觸發，官方規格 30 ns)
+    input        reset,     // 高位準「非同步」重置訊號 (Active-High Asynchronous)
+    input  [9:0] X,         // 10-bit 無號數 X 座標 (範圍 0 ~ 1023)
+    input  [9:0] Y,         // 10-bit 無號數 Y 座標 (範圍 0 ~ 1023)
+    output reg   valid,     // 結果有效訊號 (拉高 1 個 clock 後必須歸零)
+    output reg   is_inside  // 判斷結果：1 = 在圍籬內，0 = 在圍籬外
+);
+
+    // ------------------------------------------------------------------------
+    // 1. FSM 狀態編碼 (2-bit 剛好表示 4 個狀態)
+    // ------------------------------------------------------------------------
+    localparam [1:0] S_READ   = 2'd0; // 讀取 1 顆物體座標 + 6 顆接收器座標 (共 7 週期)
+    localparam [1:0] S_SORT   = 2'd1; // 固定 P[0]，對 P[1]~P[5] 做逆時針氣泡排序 (共 10 週期)
+    localparam [1:0] S_CHECK  = 2'd2; // 依序檢查 6 條圍籬邊的外積正負號 (共 6 週期)
+    localparam [1:0] S_OUTPUT = 2'd3; // 輸出 valid=1 與 is_inside，下一拍立即歸零回 S_READ (1 週期)
+
+    // ------------------------------------------------------------------------
+    // 2. 控制暫存器與資料暫存器宣告
+    // ------------------------------------------------------------------------
+    reg [1:0] state, next_state; // 目前狀態與次態
+    reg [2:0] cnt;               // 共用計數器：S_READ 用於 0~6；S_CHECK 用於 0~5
+    reg [2:0] sort_i, sort_j;    // 氣泡排序外/內迴圈指標：sort_i (4->1), sort_j (1->sort_i)
+    reg       inside_flag;       // 累積判斷旗標：預設為 1，只要有一條邊 <= 0 就翻成 0
+
+    reg [9:0] obj_x, obj_y;      // 存放待測物體座標
+    reg [9:0] rx [0:5];          // 存放 6 顆接收器的 X 座標
+    reg [9:0] ry [0:5];          // 存放 6 顆接收器的 Y 座標
+
+    // 輔助索引線：避免陣列存取越界，並讓電路簡潔
+    wire [2:0] next_cnt;         // S_CHECK 的下一頂點編號：(cnt + 1) mod 6
+    wire [2:0] sort_j_p1;        // S_SORT 的相鄰頂點編號：sort_j + 1
+
+    // 共用外積單元的 4 組輸入端點 (由 MUX 決定要接排序頂點還是檢查邊界)
+    // 向量 A = a_end - a_start，向量 B = b_end - b_start
+    reg  [9:0] a_start_x, a_start_y;
+    reg  [9:0] a_end_x,   a_end_y;
+    reg  [9:0] b_start_x, b_start_y;
+    reg  [9:0] b_end_x,   b_end_y;
+
+    // 外積運算位寬推導 (上機考必考重點！)：
+    // - 原始座標為 10-bit 無號數 [0, 1023]
+    // - 兩點相減範圍為 [-1023, +1023]，必須擴充成 11-bit 有號數 (signed [10:0]，範圍 -1024~+1023)
+    // - 11-bit 有號數相乘最大為 1023*1023 = 1,046,529，需 22-bit 有號數 (signed [21:0])
+    // - 兩乘積相減最大為 2,093,058 < 2^22，需 23-bit 有號數 (signed [22:0]) 絕不溢位
+    wire signed [10:0] ax, ay, bx, by;
+    wire signed [21:0] mul1, mul2;
+    wire signed [22:0] cross_val;
+
+    integer idx; // 僅用於 reset 的 for 迴圈展開，不會產生額外硬體
+
+    // 當 cnt=5 (最後一條邊 P[5]->P[0]) 時，下一個頂點繞回 0
+    assign next_cnt  = (cnt == 3'd5) ? 3'd0 : (cnt + 3'd1);
+    assign sort_j_p1 = sort_j + 3'd1;
+
+    // ------------------------------------------------------------------------
+    // 3. FSM 次態組合邏輯 (Standard 2-Always / 3-Always Style)
+    // ------------------------------------------------------------------------
+    always @(*) begin
+        next_state = state; // 預設保持原狀態，防止合成出 Latch
+        case (state)
+            S_READ: begin
+                // cnt=0 收物體，cnt=1~6 收 6 顆接收器；收完第 6 顆就跳 S_SORT
+                if (cnt == 3'd6)
+                    next_state = S_SORT;
+            end
+            S_SORT: begin
+                // 氣泡排序跑完最後一趟 (sort_i=1, sort_j=1，共 4+3+2+1=10 拍) 後跳 S_CHECK
+                if (sort_i == 3'd1 && sort_j == 3'd1)
+                    next_state = S_CHECK;
+            end
+            S_CHECK: begin
+                // 檢查完第 6 條邊 (cnt=5) 後跳 S_OUTPUT
+                if (cnt == 3'd5)
+                    next_state = S_OUTPUT;
+            end
+            S_OUTPUT: begin
+                // 規格書圖三：valid 拉高 1 拍後下一拍立刻降為 0，同時接收下一組物體座標
+                next_state = S_READ;
+            end
+            default: begin
+                next_state = S_READ;
+            end
+        endcase
+    end
+
+    // ------------------------------------------------------------------------
+    // 4. 共用外積 ALU 的輸入多工器 (Resource Sharing 核心！)
+    // ------------------------------------------------------------------------
+    always @(*) begin
+        // 預設值對應 S_SORT 狀態 (同時避免 Latch)：
+        //   A = P[sort_j]   - P[0]
+        //   B = P[sort_j+1] - P[0]
+        a_start_x = rx[0];
+        a_start_y = ry[0];
+        a_end_x   = rx[sort_j];
+        a_end_y   = ry[sort_j];
+        b_start_x = rx[0];
+        b_start_y = ry[0];
+        b_end_x   = rx[sort_j_p1];
+        b_end_y   = ry[sort_j_p1];
+
+        // 切換到 S_CHECK 狀態時，改接物體與圍籬邊界向量：
+        //   A = P[cnt]      - Obj  (物體指向頂點)
+        //   B = P[next_cnt] - P[cnt] (逆時針圍籬邊向量)
+        if (state == S_CHECK) begin
+            a_start_x = obj_x;
+            a_start_y = obj_y;
+            a_end_x   = rx[cnt];
+            a_end_y   = ry[cnt];
+            b_start_x = rx[cnt];
+            b_start_y = ry[cnt];
+            b_end_x   = rx[next_cnt];
+            b_end_y   = ry[next_cnt];
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // 5. 共用有號向量外積運算單元：Cross(A, B) = Ax*By - Bx*Ay
+    //    防雷關鍵：10-bit 無號數相減前一定要先在 MSB 補 1'b0 並加 $signed()！
+    // ------------------------------------------------------------------------
+    assign ax        = $signed({1'b0, a_end_x}) - $signed({1'b0, a_start_x});
+    assign ay        = $signed({1'b0, a_end_y}) - $signed({1'b0, a_start_y});
+    assign bx        = $signed({1'b0, b_end_x}) - $signed({1'b0, b_start_x});
+    assign by        = $signed({1'b0, b_end_y}) - $signed({1'b0, b_start_y});
+    assign mul1      = ax * by;
+    assign mul2      = bx * ay;
+    assign cross_val = mul1 - mul2; // Verilog 會自動將 22-bit signed 符號擴充成 23-bit 相減
+
+    // ------------------------------------------------------------------------
+    // 6. 循序邏輯區塊 (Flip-Flops)：處理 Reset、資料鎖存、排序交換與輸出
+    // ------------------------------------------------------------------------
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            // 非同步重置：將所有控制旗標與暫存器清為確定狀態，特別確保 valid = 0
+            state       <= S_READ;
+            cnt         <= 3'd0;
+            sort_i      <= 3'd4;
+            sort_j      <= 3'd1;
+            inside_flag <= 1'b1;
+            valid       <= 1'b0;
+            is_inside   <= 1'b0;
+            obj_x       <= 10'd0;
+            obj_y       <= 10'd0;
+            for (idx = 0; idx < 6; idx = idx + 1) begin
+                rx[idx] <= 10'd0;
+                ry[idx] <= 10'd0;
+            end
+        end else begin
+            state <= next_state;
+
+            case (state)
+                // --- 階段一：依序讀取 7 筆座標 ---
+                S_READ: begin
+                    valid <= 1'b0;
+                    if (cnt == 3'd0) begin
+                        // Reset 後第 1 拍 (或 valid 歸零後第 1 拍)：鎖存待測物體座標
+                        obj_x <= X;
+                        obj_y <= Y;
+                        cnt   <= 3'd1;
+                    end else begin
+                        // 第 2~7 拍 (cnt=1~6)：依序存入 rx[0]~rx[5] 與 ry[0]~ry[5]
+                        rx[cnt - 3'd1] <= X;
+                        ry[cnt - 3'd1] <= Y;
+                        if (cnt == 3'd6) begin
+                            // 收完最後一顆接收器，初始化排序指標準備進入 S_SORT
+                            cnt    <= 3'd0;
+                            sort_i <= 3'd4;
+                            sort_j <= 3'd1;
+                        end else begin
+                            cnt <= cnt + 3'd1;
+                        end
+                    end
+                end
+
+                // --- 階段二：以 P[0] 為原點，將 P[1]~P[5] 排成逆時針 (CCW) ---
+                S_SORT: begin
+                    // cross_val[22] 為符號位 (MSB=1 代表外積 < 0)
+                    // 外積 < 0 表示 P[j+1] 在 P[j] 的順時針方向，順序顛倒，立刻交換！
+                    if (cross_val[22]) begin
+                        rx[sort_j]    <= rx[sort_j_p1];
+                        ry[sort_j]    <= ry[sort_j_p1];
+                        rx[sort_j_p1] <= rx[sort_j];
+                        ry[sort_j_p1] <= ry[sort_j];
+                    end
+
+                    // 更新氣泡排序雙迴圈指標
+                    if (sort_j == sort_i) begin
+                        if (sort_i == 3'd1) begin
+                            // 排序完成，重置 cnt=0 與 inside_flag=1 準備進入 S_CHECK
+                            cnt         <= 3'd0;
+                            inside_flag <= 1'b1;
+                        end else begin
+                            // 本趟結束，外迴圈縮短 1 格，內迴圈從 1 重新開始
+                            sort_i <= sort_i - 3'd1;
+                            sort_j <= 3'd1;
+                        end
+                    end else begin
+                        sort_j <= sort_j + 3'd1;
+                    end
+                end
+
+                // --- 階段三：依序檢查 6 條圍籬邊 (必須全部 > 0 才算在圍籬內) ---
+                S_CHECK: begin
+                    if (cnt == 3'd5) begin
+                        // 關鍵細節！在最後一條邊 (cnt=5) 同時拉高 valid 並輸出結果，
+                        // 必須將前 5 條邊的累積結果 (inside_flag) 與第 6 條邊 (cross_val > 0) 做 AND！
+                        valid     <= 1'b1;
+                        is_inside <= inside_flag && (cross_val > 23'sd0);
+                        cnt       <= 3'd0;
+                    end else begin
+                        // 前 5 條邊只要有任何一條外積 <= 0 (右轉或共線)，就判出局
+                        if (cross_val <= 23'sd0)
+                            inside_flag <= 1'b0;
+                        cnt <= cnt + 3'd1;
+                    end
+                end
+
+                // --- 階段四：維持 valid=1 恰好 1 個週期後復歸為 0 ---
+                S_OUTPUT: begin
+                    // 在這個 posedge 上 Host 已取樣完 valid=1 與 is_inside，
+                    // 我們立刻把 valid 拉低並回到 S_READ (cnt=0)，下一拍直接收新物體！
+                    valid     <= 1'b0;
+                    is_inside <= 1'b0;
+                    cnt       <= 3'd0;
+                end
+
+                default: begin
+                    valid <= 1'b0;
+                    cnt   <= 3'd0;
+                end
+            endcase
+        end
+    end
+
+endmodule
